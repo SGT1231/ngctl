@@ -1,7 +1,7 @@
 /*
  * graph.c
  *
- * Copyright (c) 2026 Ibaraki University
+ * Copyright (c) 2026 SGT
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -26,7 +26,11 @@
  * SUCH DAMAGE.
  */
 
+#ifdef TEST_GRAPH
+#include <ngctl.h>
+#else
 #include "ngctl.h"
+#endif
 
 #define UNNAMED		"<unnamed>"
 
@@ -34,29 +38,50 @@
 #define BOX_H		4	/* node box height in rows */
 #define GAP		5	/* rows between a parent bottom and child top */
 #define CHILD_GAP	6	/* min columns between child subtrees */
+#define H_GAP		6	/* min columns between parent and right child */
 #define HMARGIN		4	/* canvas horizontal margin */
 #define VMARGIN		4	/* canvas vertical margin */
 #define COMP_GAP	8	/* columns between disconnected components */
 #define CROSS_VOFFSET	2	/* rows from source box for cross edges */
+#define MAX_PATH	256	/* longest simple path search limit */
 
-/* Internal graph structures */
+/*
+ * Internal graph structures.
+ *
+ * Layout policy:
+ *  - The longest simple path from a component's start node is the main
+ *    path and is laid out vertically.
+ *  - Nodes not on the main path are attached as side branches to the
+ *    closest main-path node and laid out to the right (and downwards if
+ *    they have further descendants).
+ */
 struct gnode {
 	struct nodeinfo	 info;
-	int		 visited;
-	int		 comp;
-	int		 parent;
-	int		*children;
-	int		 nchildren;
-	int		 cap_children;
-	int		 subtree_w;
-	int		 cx;		/* center column */
+	int		 comp;		/* component id */
+	int		 placed;	/* already laid out */
+	int		 on_main;	/* member of main path */
+	int		 main_order;	/* index on main path */
+	int		 cx;		/* box center column */
+	int		 cy;		/* box center row */
+	int		 x;		/* left column (kept in sync with cx) */
 	int		 y;		/* top row */
-	int		 left;
-	int		 right;
-	int		 level;
-	int		*adj;
+	int		 left;		/* left column */
+	int		 right;		/* right column */
+	int		 top;		/* top row */
+	int		 bottom;	/* bottom row */
+	int		 subtree_w;	/* width of this node plus branches */
+	int		 subtree_h;	/* height of this node plus branches */
+	int		*branches;	/* descendants laid out below */
+	int		 nbranches;
+	int		 cap_branches;
+	int		*side;		/* side branches to the right */
+	int		 nside;
+	int		 cap_side;
+	int		*adj;		/* adjacent edge indices */
 	int		 nadj;
 	int		 cap_adj;
+	int		 src_label_y;	/* next row for source-side hook labels */
+	int		 tgt_label_y;	/* next row for target-side hook labels */
 };
 
 struct gedge {
@@ -64,11 +89,7 @@ struct gedge {
 	ng_ID_t		 id2;		/* peer node id */
 	char		 hook1[NG_HOOKSIZ];
 	char		 hook2[NG_HOOKSIZ];
-	int		 tree;		/* 1 if used in DFS tree */
-	int		 parent;	/* node index, if tree */
-	int		 child;		/* node index, if tree */
-	char		 hook_parent[NG_HOOKSIZ];
-	char		 hook_child[NG_HOOKSIZ];
+	int		 drawn;		/* 1 if already rendered as main/side */
 };
 
 static struct gnode	*nodes = NULL;
@@ -159,7 +180,8 @@ add_node(const struct nodeinfo *info)
 	memcpy(&gn->info, info, sizeof(*info));
 	gn->info.name[NG_NODESIZ - 1] = '\0';
 	gn->info.type[NG_TYPESIZ - 1] = '\0';
-	gn->parent = -1;
+	gn->comp = -1;
+	gn->main_order = -1;
 	return (gn);
 }
 
@@ -200,8 +222,6 @@ add_edge(ng_ID_t id1, ng_ID_t id2, const char *h1, const char *h2)
 	e->id2 = id2;
 	strlcpy(e->hook1, h1, sizeof(e->hook1));
 	strlcpy(e->hook2, h2, sizeof(e->hook2));
-	e->parent = -1;
-	e->child = -1;
 	return (0);
 }
 
@@ -215,7 +235,8 @@ free_graph(void)
 
 	if (nodes != NULL) {
 		for (i = 0; i < num_nodes; i++) {
-			free(nodes[i].children);
+			free(nodes[i].branches);
+			free(nodes[i].side);
 			free(nodes[i].adj);
 		}
 	}
@@ -362,43 +383,6 @@ fetch_hooks(void)
 /*
  * Adjacency helpers.
  */
-static const char *
-edge_hook_at(int node_idx, int edge_idx)
-{
-	struct gedge *e = &edges[edge_idx];
-
-	if (nodes[node_idx].info.id == e->id1)
-		return (e->hook1);
-	return (e->hook2);
-}
-
-static int	 adj_sort_node_idx;
-
-static int
-adj_cmp(const void *a, const void *b)
-{
-	const int ea = *(const int *)a;
-	const int eb = *(const int *)b;
-	const char *ha = edge_hook_at(adj_sort_node_idx, ea);
-	const char *hb = edge_hook_at(adj_sort_node_idx, eb);
-	ng_ID_t na, nb;
-	int c;
-
-	c = strcmp(ha, hb);
-	if (c != 0)
-		return (c);
-
-	na = (nodes[adj_sort_node_idx].info.id == edges[ea].id1) ?
-	    edges[ea].id2 : edges[ea].id1;
-	nb = (nodes[adj_sort_node_idx].info.id == edges[eb].id1) ?
-	    edges[eb].id2 : edges[eb].id1;
-	if (na < nb)
-		return (-1);
-	if (na > nb)
-		return (1);
-	return (0);
-}
-
 static void
 add_adj(struct gnode *gn, int edge_idx)
 {
@@ -413,24 +397,6 @@ add_adj(struct gnode *gn, int edge_idx)
 		gn->cap_adj = newcap;
 	}
 	gn->adj[gn->nadj++] = edge_idx;
-}
-
-static void
-add_child(int parent_idx, int child_idx)
-{
-	struct gnode *gn = &nodes[parent_idx];
-
-	if (gn->nchildren >= gn->cap_children) {
-		int newcap = gn->cap_children == 0 ? 4 : gn->cap_children * 2;
-		int *newc = realloc(gn->children, newcap * sizeof(*newc));
-		if (newc == NULL) {
-			warn("realloc");
-			return;
-		}
-		gn->children = newc;
-		gn->cap_children = newcap;
-	}
-	gn->children[gn->nchildren++] = child_idx;
 }
 
 static void
@@ -449,154 +415,172 @@ build_adjacency(void)
 	}
 }
 
-static void
-sort_adjacency(void)
-{
-	int i;
-
-	for (i = 0; i < num_nodes; i++) {
-		adj_sort_node_idx = i;
-		qsort(nodes[i].adj, nodes[i].nadj, sizeof(int), adj_cmp);
-	}
-}
-
 /*
- * Build a DFS spanning tree starting at root.  Nodes are already sorted
- * by id, so choosing the first unvisited node gives a deterministic root.
- */
-static void
-build_tree(int u, int comp_id)
-{
-	int i;
-
-	nodes[u].visited = 1;
-	nodes[u].comp = comp_id;
-
-	for (i = 0; i < nodes[u].nadj; i++) {
-		struct gedge *e = &edges[nodes[u].adj[i]];
-		struct gnode *vgn;
-		int v;
-		const char *hook_u, *hook_v;
-
-		if (nodes[u].info.id == e->id1) {
-			vgn = find_node(e->id2);
-			hook_u = e->hook1;
-			hook_v = e->hook2;
-		} else {
-			vgn = find_node(e->id1);
-			hook_u = e->hook2;
-			hook_v = e->hook1;
-		}
-		if (vgn == NULL)
-			continue;
-		v = (int)(vgn - nodes);
-
-		if (nodes[v].visited) {
-			if (v != nodes[u].parent)
-				e->tree = 0;
-			continue;
-		}
-
-		e->tree = 1;
-		e->parent = u;
-		e->child = v;
-		strlcpy(e->hook_parent, hook_u, sizeof(e->hook_parent));
-		strlcpy(e->hook_child, hook_v, sizeof(e->hook_child));
-
-		/*
-		 * If this edge is parallel to a previously added tree edge,
-		 * make this one non-tree to keep the tree a simple graph.
-		 */
-		if (nodes[v].parent != -1)
-			e->tree = 0;
-		else
-			nodes[v].parent = u;
-		if (e->tree) {
-			add_child(u, v);
-			build_tree(v, comp_id);
-		}
-	}
-}
-
-/*
- * Compute the required width of each subtree (post-order).
+ * Convert a node id to its index in the global nodes array.
  */
 static int
-compute_subtree_width(int u)
+node_idx_by_id(ng_ID_t id)
 {
-	struct gnode *gn = &nodes[u];
-	int sum, i;
+	int i;
 
-	if (gn->nchildren == 0) {
-		gn->subtree_w = box_width;
-		return (box_width);
-	}
-
-	sum = 0;
-	for (i = 0; i < gn->nchildren; i++)
-		sum += compute_subtree_width(gn->children[i]);
-	sum += (gn->nchildren - 1) * CHILD_GAP;
-
-	gn->subtree_w = (box_width > sum) ? box_width : sum;
-	return (gn->subtree_w);
+	for (i = 0; i < num_nodes; i++)
+		if (nodes[i].info.id == id)
+			return (i);
+	return (-1);
 }
 
 /*
- * Place a node and recurse into its children.
+ * Given a node index and an adjacent edge index, return the index of the
+ * peer node connected by that edge.
+ */
+static int
+edge_peer(int node_idx, int edge_idx)
+{
+	struct gedge *e = &edges[edge_idx];
+
+	if (nodes[node_idx].info.id == e->id1)
+		return (node_idx_by_id(e->id2));
+	return (node_idx_by_id(e->id1));
+}
+
+/*
+ * Mark all nodes reachable from start with the given component id.
+ * Uses a simple queue-based BFS over the undirected adjacency lists.
  */
 static void
-place_node(int u, int cx, int y, int level)
+mark_component(int start, int comp_id)
 {
-	struct gnode *gn = &nodes[u];
-	int total, start, child_y, i;
+	int *q, qh, qt, i;
 
-	gn->cx = cx;
-	gn->y = y;
-	gn->level = level;
-	gn->left = cx - box_width / 2;
-	gn->right = cx + box_width / 2;
-
-	if (gn->nchildren == 0)
+	q = malloc(num_nodes * sizeof(*q));
+	if (q == NULL) {
+		warn("malloc");
 		return;
-
-	total = 0;
-	for (i = 0; i < gn->nchildren; i++)
-		total += nodes[gn->children[i]].subtree_w;
-	total += (gn->nchildren - 1) * CHILD_GAP;
-
-	start = cx - total / 2;
-	child_y = y + BOX_H + GAP;
-	for (i = 0; i < gn->nchildren; i++) {
-		int ci = gn->children[i];
-		int ccx = start + nodes[ci].subtree_w / 2;
-
-		place_node(ci, ccx, child_y, level + 1);
-		start += nodes[ci].subtree_w + CHILD_GAP;
 	}
+	qh = 0;
+	qt = 0;
+	q[qt++] = start;
+	nodes[start].comp = comp_id;
+	nodes[start].placed = 1;
+
+	while (qh < qt) {
+		int u = q[qh++];
+
+		for (i = 0; i < nodes[u].nadj; i++) {
+			int v = edge_peer(u, nodes[u].adj[i]);
+
+			if (v < 0 || nodes[v].placed)
+				continue;
+			nodes[v].comp = comp_id;
+			nodes[v].placed = 1;
+			q[qt++] = v;
+		}
+	}
+	free(q);
+
+	/* Clear the temporary BFS marker so layout can reuse placed. */
+	for (i = 0; i < num_nodes; i++)
+		if (nodes[i].comp == comp_id)
+			nodes[i].placed = 0;
 }
 
 /*
- * Shift every node in a component horizontally by offset columns.
+ * Choose the main-path start node for a component.
+ * Prefer the socket-typed node with the smallest id; otherwise use the
+ * node with the smallest id.
  */
-static void
-shift_component(int comp_id, int offset)
+static int
+find_component_start(int comp_id)
 {
+	int best = -1;
 	int i;
 
 	for (i = 0; i < num_nodes; i++) {
 		if (nodes[i].comp != comp_id)
 			continue;
-		nodes[i].cx += offset;
-		nodes[i].left += offset;
-		nodes[i].right += offset;
+		if (best == -1) {
+			best = i;
+			continue;
+		}
+		if (strcmp(nodes[i].info.type, "socket") == 0) {
+			if (strcmp(nodes[best].info.type, "socket") != 0 ||
+			    nodes[i].info.id < nodes[best].info.id)
+				best = i;
+		} else if (strcmp(nodes[best].info.type, "socket") != 0 &&
+		    nodes[i].info.id < nodes[best].info.id) {
+			best = i;
+		}
 	}
+	return (best);
+}
+
+/*
+ * Recursive DFS to enumerate simple paths and keep the longest one.
+ * Ties are broken by the terminal node id (smaller wins).
+ */
+static void
+dfs_longest(int u, int depth, int *path, int *in_path,
+    int *best_len, int *best_path)
+{
+	int i;
+
+	path[depth] = u;
+	if (depth + 1 > *best_len ||
+	    (depth + 1 == *best_len &&
+	     nodes[path[depth]].info.id < nodes[best_path[*best_len - 1]].info.id)) {
+		*best_len = depth + 1;
+		memcpy(best_path, path, *best_len * sizeof(*best_path));
+	}
+
+	for (i = 0; i < nodes[u].nadj; i++) {
+		int v = edge_peer(u, nodes[u].adj[i]);
+
+		if (v < 0 || in_path[v])
+			continue;
+		in_path[v] = 1;
+		dfs_longest(v, depth + 1, path, in_path, best_len, best_path);
+		in_path[v] = 0;
+	}
+}
+
+/*
+ * Find the longest simple path starting at start.  Returns 0 on success
+ * and fills out_path/out_len.
+ */
+static int
+find_longest_path(int start, int *out_path, int *out_len)
+{
+	int *path, *best_path, *in_path;
+	int best_len = 0;
+
+	path = malloc(num_nodes * sizeof(*path));
+	best_path = malloc(num_nodes * sizeof(*best_path));
+	in_path = calloc(num_nodes, sizeof(*in_path));
+	if (path == NULL || best_path == NULL || in_path == NULL) {
+		warn("malloc");
+		free(path);
+		free(best_path);
+		free(in_path);
+		return (-1);
+	}
+
+	in_path[start] = 1;
+	dfs_longest(start, 0, path, in_path, &best_len, best_path);
+
+	memcpy(out_path, best_path, best_len * sizeof(*out_path));
+	*out_len = best_len;
+
+	free(path);
+	free(best_path);
+	free(in_path);
+	return (0);
 }
 
 /*
  * Compute the common node box width from the longest name/type string.
  */
 static void
-compute_layout(void)
+compute_box_width(void)
 {
 	size_t max_len = 0;
 	const char *name, *type;
@@ -618,46 +602,256 @@ compute_layout(void)
 }
 
 /*
- * Build the tree layout for all components.
+ * Place the main-path nodes in a vertical column.
+ */
+static void
+place_main_path(int *path, int len, int main_col, int start_y)
+{
+	int i;
+
+	for (i = 0; i < len; i++) {
+		struct gnode *gn = &nodes[path[i]];
+
+		gn->cx = main_col;
+		gn->cy = start_y + i * (BOX_H + GAP) + BOX_H / 2;
+		gn->x = gn->cx - box_width / 2;
+		gn->y = start_y + i * (BOX_H + GAP);
+		gn->left = gn->x;
+		gn->right = gn->x + box_width;
+		gn->top = gn->y;
+		gn->bottom = gn->y + BOX_H;
+		gn->placed = 1;
+		gn->on_main = 1;
+		gn->main_order = i;
+	}
+}
+
+/*
+ * Recursively place a subtree rooted at root.  The first unplaced
+ * neighbour is placed below as a vertical continuation; any remaining
+ * neighbours are placed to the right as side branches.
+ */
+static void
+place_subtree(int root, int cx, int cy)
+{
+	struct gnode *gn = &nodes[root];
+	int *unplaced = NULL;
+	int n = 0, cap = 0;
+	int side_x, i;
+
+	gn->cx = cx;
+	gn->cy = cy + BOX_H / 2;
+	gn->x = cx - box_width / 2;
+	gn->y = cy;
+	gn->left = gn->x;
+	gn->right = gn->x + box_width;
+	gn->top = cy;
+	gn->bottom = cy + BOX_H;
+	gn->placed = 1;
+
+	for (i = 0; i < gn->nadj; i++) {
+		int v = edge_peer(root, gn->adj[i]);
+
+		if (v < 0 || nodes[v].placed)
+			continue;
+		if (n >= cap) {
+			cap = cap == 0 ? 4 : cap * 2;
+			unplaced = realloc(unplaced, cap * sizeof(*unplaced));
+			if (unplaced == NULL) {
+				warn("realloc");
+				return;
+			}
+		}
+		unplaced[n++] = v;
+	}
+
+	if (n == 0) {
+		free(unplaced);
+		return;
+	}
+
+	/* First unplaced neighbour continues below. */
+	gn->branches = realloc(gn->branches,
+	    (gn->nbranches + 1) * sizeof(*gn->branches));
+	gn->branches[gn->nbranches++] = unplaced[0];
+	place_subtree(unplaced[0], cx, cy + BOX_H + GAP);
+
+	/* Remaining neighbours branch to the right. */
+	side_x = cx + box_width + H_GAP + box_width / 2;
+	for (i = 1; i < n; i++) {
+		gn->side = realloc(gn->side,
+		    (gn->nside + 1) * sizeof(*gn->side));
+		gn->side[gn->nside++] = unplaced[i];
+		place_subtree(unplaced[i], side_x, cy);
+		side_x += box_width + CHILD_GAP;
+	}
+
+	free(unplaced);
+}
+
+/*
+ * Attach side branches to each main-path node.  Neighbours that are not
+ * part of the main path are placed to the right of their connecting node.
+ */
+static void
+place_main_branches(int comp_id, int main_col)
+{
+	int i, j;
+
+	for (i = 0; i < num_nodes; i++) {
+		struct gnode *gn = &nodes[i];
+		int *unplaced = NULL;
+		int n = 0, cap = 0;
+		int side_x;
+
+		if (!gn->on_main || gn->comp != comp_id)
+			continue;
+
+		for (j = 0; j < gn->nadj; j++) {
+			int v = edge_peer(i, gn->adj[j]);
+
+			if (v < 0 || nodes[v].placed)
+				continue;
+			if (n >= cap) {
+				cap = cap == 0 ? 4 : cap * 2;
+				unplaced = realloc(unplaced,
+				    cap * sizeof(*unplaced));
+				if (unplaced == NULL) {
+					warn("realloc");
+					return;
+				}
+			}
+			unplaced[n++] = v;
+		}
+
+		if (n == 0)
+			continue;
+
+		side_x = main_col + box_width + H_GAP + box_width / 2;
+		for (j = 0; j < n; j++) {
+			gn->side = realloc(gn->side,
+			    (gn->nside + 1) * sizeof(*gn->side));
+			gn->side[gn->nside++] = unplaced[j];
+			place_subtree(unplaced[j], side_x, gn->y);
+			side_x += box_width + CHILD_GAP;
+		}
+		free(unplaced);
+	}
+}
+
+/*
+ * Shift every node in a component horizontally by offset columns.
+ */
+static void
+shift_component(int comp_id, int offset)
+{
+	int i;
+
+	for (i = 0; i < num_nodes; i++) {
+		if (nodes[i].comp != comp_id)
+			continue;
+		nodes[i].cx += offset;
+		nodes[i].x += offset;
+		nodes[i].left += offset;
+		nodes[i].right += offset;
+	}
+}
+
+/*
+ * Compute the bounding box of a component.
+ */
+static void
+component_bounds(int comp_id, int *min_left, int *max_right, int *max_y)
+{
+	int i;
+
+	*min_left = INT_MAX;
+	*max_right = INT_MIN;
+	*max_y = INT_MIN;
+	for (i = 0; i < num_nodes; i++) {
+		if (nodes[i].comp != comp_id)
+			continue;
+		if (nodes[i].left < *min_left)
+			*min_left = nodes[i].left;
+		if (nodes[i].right > *max_right)
+			*max_right = nodes[i].right;
+		if (nodes[i].y > *max_y)
+			*max_y = nodes[i].y;
+	}
+}
+
+/*
+ * Layout one connected component.  The component is placed with its
+ * main path vertical and side branches extending to the right.
+ */
+static void
+layout_component(int comp_id, int *next_x, int *next_y)
+{
+	int start, *path, path_len;
+	int min_left, max_right, max_y;
+	int offset;
+
+	start = find_component_start(comp_id);
+	if (start < 0)
+		return;
+
+	path = malloc(num_nodes * sizeof(*path));
+	if (path == NULL) {
+		warn("malloc");
+		return;
+	}
+
+	if (find_longest_path(start, path, &path_len) < 0) {
+		free(path);
+		return;
+	}
+
+	place_main_path(path, path_len, *next_x + box_width / 2, *next_y);
+	place_main_branches(comp_id, *next_x + box_width / 2);
+
+	component_bounds(comp_id, &min_left, &max_right, &max_y);
+	offset = *next_x - min_left;
+	shift_component(comp_id, offset);
+	*next_x += (max_right - min_left + 1) + COMP_GAP;
+	if (max_y + BOX_H > *next_y)
+		*next_y = max_y + BOX_H;
+
+	free(path);
+}
+
+/*
+ * Build the graph layout for all components.
  */
 static void
 layout_graph(void)
 {
 	int i;
+	int next_x, next_y;
 
 	build_adjacency();
-	sort_adjacency();
-
 	comp_count = 0;
-	next_comp_x = HMARGIN;
+
+	/* Mark connected components using BFS. */
 	for (i = 0; i < num_nodes; i++) {
-		int min_left, max_right, max_y, offset, j;
-
-		if (nodes[i].visited)
+		if (nodes[i].comp != -1)
 			continue;
-
-		build_tree(i, comp_count);
-		compute_subtree_width(i);
-		place_node(i, 0, 0, 0);
-
-		min_left = INT_MAX;
-		max_right = INT_MIN;
-		max_y = INT_MIN;
-		for (j = 0; j < num_nodes; j++) {
-			if (nodes[j].comp != comp_count)
-				continue;
-			if (nodes[j].left < min_left)
-				min_left = nodes[j].left;
-			if (nodes[j].right > max_right)
-				max_right = nodes[j].right;
-			if (nodes[j].y > max_y)
-				max_y = nodes[j].y;
-		}
-
-		offset = next_comp_x - min_left;
-		shift_component(comp_count, offset);
-		next_comp_x += (max_right - min_left + 1) + COMP_GAP;
+		mark_component(i, comp_count);
 		comp_count++;
+	}
+
+	next_x = HMARGIN;
+	next_y = VMARGIN;
+	for (i = 0; i < comp_count; i++) {
+		int min_left, max_right, max_y;
+		int comp_x, comp_y;
+
+		comp_x = next_x;
+		comp_y = next_y;
+		layout_component(i, &comp_x, &comp_y);
+
+		component_bounds(i, &min_left, &max_right, &max_y);
+		if (max_y + BOX_H + COMP_GAP > next_y)
+			next_y = max_y + BOX_H + COMP_GAP;
 	}
 }
 
@@ -801,170 +995,6 @@ draw_box(int idx)
 		putch(r + 3, j, '-');
 	putch(r + 3, l, '+');
 	putch(r + 3, rt, '+');
-}
-
-/*
- * Draw a tree edge as a straight vertical line from parent to child,
- * with source and target hook labels in the rows adjacent to each box.
- */
-static void
-draw_tree_edge(int eidx)
-{
-	struct gedge *e = &edges[eidx];
-	struct gnode *p = &nodes[e->parent];
-	struct gnode *c = &nodes[e->child];
-	int col = c->cx;
-	int sr = p->y + BOX_H;
-	int er = c->y - 1;
-	int r;
-
-	putstr(sr, col - strlen(e->hook_parent) / 2, e->hook_parent);
-	putstr(er, col - strlen(e->hook_child) / 2, e->hook_child);
-
-	putch(p->y + BOX_H - 1, col, '+');
-	putch(c->y, col, '+');
-
-	for (r = sr + 1; r < er; r++)
-		putch(r, col, '|');
-}
-
-/*
- * Find an empty attachment cell just below the source box.  The whole
- * hook label must fit in empty cells, otherwise it would overwrite an
- * existing tree label.
- */
-static int
-find_source_attach(int src, int tgt_cx, const char *label,
-    int *sr, int *sc)
-{
-	struct gnode *gn = &nodes[src];
-	int lablen = strlen(label);
-	int best_c = -1, best_dist = INT_MAX;
-	int r, c;
-
-	for (r = gn->y + BOX_H;
-	    r < gn->y + BOX_H + CROSS_VOFFSET && r < canvas_rows; r++) {
-		for (c = gn->left + 1; c < gn->right; c++) {
-			int start = c - lablen / 2;
-			int end = start + lablen - 1;
-			int k, ok = 1;
-
-			if (start < 0 || end >= canvas_cols)
-				continue;
-			for (k = start; k <= end; k++) {
-				if (canvas[r][k] != ' ') {
-					ok = 0;
-					break;
-				}
-			}
-			if (!ok)
-				continue;
-			if (abs(c - tgt_cx) < best_dist) {
-				best_dist = abs(c - tgt_cx);
-				best_c = c;
-			}
-		}
-		if (best_c >= 0)
-			break;
-	}
-	if (best_c < 0)
-		return (-1);
-	*sr = r;
-	*sc = best_c;
-	return (0);
-}
-
-/*
- * Find an empty attachment cell just outside the target box (left or
- * right wall).  The hook label is placed completely outside the box.
- * Return the wall column in *wall_col.
- */
-static int
-find_target_attach(int tgt, int src_cx, const char *label,
-    int *tr, int *tc, int *wall_col)
-{
-	struct gnode *gn = &nodes[tgt];
-	int lablen = strlen(label);
-	int side = (gn->cx < src_cx) ? -1 : 1;
-	int s, i;
-
-	for (s = 0; s < 2; s++) {
-		int w = (side < 0) ? gn->left : gn->right;
-		int rows[2] = { gn->y + 1, gn->y + 2 };
-
-		for (i = 0; i < 2; i++) {
-			int r = rows[i];
-			int c = w + side * (4 + lablen / 2);
-			int start = c - lablen / 2;
-			int end = start + lablen - 1;
-			int k, ok = 1;
-			int stub;
-
-			if (r < 0 || r >= canvas_rows)
-				continue;
-			if (start < 0 || end >= canvas_cols)
-				continue;
-			for (k = start; k <= end; k++) {
-				if (canvas[r][k] != ' ') {
-					ok = 0;
-					break;
-				}
-			}
-			if (!ok)
-				continue;
-			stub = w + side;
-			if (stub < 0 || stub >= canvas_cols ||
-			    canvas[r][stub] != ' ')
-				continue;
-
-			*tr = r;
-			*tc = c;
-			*wall_col = w;
-			return (0);
-		}
-		side = -side;
-	}
-
-	/*
-	 * Fallback: try to place the target label on the side of the box
-	 * that faces away from the source, but at a column far enough from
-	 * the box that the label plus a small stub fit.
-	 */
-	{
-		int w = (gn->cx < src_cx) ? gn->left : gn->right;
-		int side2 = (gn->cx < src_cx) ? -1 : 1;
-		int c = w + side2 * (4 + lablen / 2);
-		int start = c - lablen / 2;
-		int end = start + lablen - 1;
-		int r;
-
-		for (r = gn->y + 1; r < gn->y + BOX_H - 1; r++) {
-			int k, ok = 1;
-			int stub;
-
-			if (r < 0 || r >= canvas_rows)
-				continue;
-			if (start < 0 || end >= canvas_cols)
-				continue;
-			for (k = start; k <= end; k++) {
-				if (canvas[r][k] != ' ') {
-					ok = 0;
-					break;
-				}
-			}
-			if (!ok)
-				continue;
-			stub = w + side2;
-			if (stub < 0 || stub >= canvas_cols ||
-			    canvas[r][stub] != ' ')
-				continue;
-			*tr = r;
-			*tc = c;
-			*wall_col = w;
-			return (0);
-		}
-	}
-	return (-1);
 }
 
 /*
@@ -1144,69 +1174,119 @@ draw_path_line(int *path, int len)
 }
 
 /*
- * Draw a non-tree (cross/back) edge by routing around obstacles.
+ * Pick attachment points on the outside of the source and target boxes.
+ * The chosen side faces the peer node so the BFS path starts and ends in
+ * empty cells just outside the box walls.
  */
 static void
-route_cross_edge(int eidx)
+get_attach(int src_idx, int tgt_idx, int *sr, int *sc, int *tr, int *tc)
+{
+	struct gnode *s = &nodes[src_idx];
+	struct gnode *t = &nodes[tgt_idx];
+	int dx = t->cx - s->cx;
+	int dy = t->cy - s->cy;
+
+	if (abs(dy) >= abs(dx)) {
+		/* vertical connection */
+		if (t->cy > s->cy) {
+			*sr = s->bottom + 1;
+			*sc = s->cx;
+			*tr = t->top - 1;
+			*tc = t->cx;
+		} else {
+			*sr = s->top - 1;
+			*sc = s->cx;
+			*tr = t->bottom + 1;
+			*tc = t->cx;
+		}
+	} else {
+		/* horizontal connection */
+		if (t->cx > s->cx) {
+			*sr = s->cy;
+			*sc = s->right + 1;
+			*tr = t->cy;
+			*tc = t->left - 1;
+		} else {
+			*sr = s->cy;
+			*sc = s->left - 1;
+			*tr = t->cy;
+			*tc = t->right + 1;
+		}
+	}
+}
+
+/*
+ * Draw one edge by routing between the centers of its two endpoints.
+ * Hook names are placed next to the corresponding endpoint.  All edges
+ * are drawn individually; cycles and confluences are routed around boxes
+ * and other edges by the BFS path finder.
+ */
+static void
+route_edge(int eidx)
 {
 	struct gedge *e = &edges[eidx];
-	struct gnode *srcgn = find_node(e->id1);
-	struct gnode *tgtgn = find_node(e->id2);
-	int src, tgt;
-	int sr, sc, tr, tc, wall_col;
+	struct gnode *n1 = find_node(e->id1);
+	struct gnode *n2 = find_node(e->id2);
+	int i1, i2;
+	int sr, sc, tr, tc;
+	int lr, lc;
+	const char *h1, *h2;
 	int *path = NULL;
 	int pathlen = 0;
 
-	if (srcgn == NULL || tgtgn == NULL)
+	if (n1 == NULL || n2 == NULL)
 		return;
-	src = (int)(srcgn - nodes);
-	tgt = (int)(tgtgn - nodes);
+	i1 = (int)(n1 - nodes);
+	i2 = (int)(n2 - nodes);
 
-	if (find_source_attach(src, tgtgn->cx, e->hook1, &sr, &sc) < 0)
-		return;
-	if (find_target_attach(tgt, srcgn->cx, e->hook2, &tr, &tc, &wall_col) < 0)
-		return;
+	/* Source is the upper/left node, target is the lower/right node. */
+	if (n1->y < n2->y || (n1->y == n2->y && n1->x < n2->x)) {
+		get_attach(i1, i2, &sr, &sc, &tr, &tc);
+		h1 = e->hook1;
+		h2 = e->hook2;
+	} else {
+		get_attach(i2, i1, &sr, &sc, &tr, &tc);
+		h1 = e->hook2;
+		h2 = e->hook1;
+	}
 
 	if (bfs_route(sr, sc, tr, tc, &path, &pathlen) < 0)
 		goto out;
 
-	putstr(sr, sc - strlen(e->hook1) / 2, e->hook1);
-	putstr(tr, tc - strlen(e->hook2) / 2, e->hook2);
-
-	putch(srcgn->y + BOX_H - 1, sc, '+');
+	draw_path_line(path, pathlen);
 
 	/*
-	 * Place a '+' at the target wall only when the label is outside the
-	 * box.  For cycle edges the label may sit on the inside of the wall;
-	 * in that case draw a horizontal connector through the wall, then
-	 * extend the stub from the opposite wall to the label.
+	 * Place hook labels on the side of the box that faces away from the
+	 * edge direction.  Source labels go behind the source box; target
+	 * labels go in front of the target box.  Multiple labels on the same
+	 * node are stacked outward using per-node counters.
 	 */
-	if ((wall_col == tgtgn->left && tc < wall_col) ||
-	    (wall_col == tgtgn->right && tc > wall_col)) {
-		/*
-		 * Label outside the wall.  The horizontal connector from the wall
-		 * to the label is drawn by draw_path_line() along the BFS path.
-		 */
+	if (abs(tr - sr) >= abs(tc - sc)) {
+		/* vertical edge: source below, target above */
+		lr = n1->src_label_y++;
+		lc = n1->cx - (int)strlen(h1) / 2;
+		putstr(lr, lc, h1);
+		lr = n2->tgt_label_y--;
+		lc = n2->cx - (int)strlen(h2) / 2;
+		putstr(lr, lc, h2);
 	} else {
-		/* Label inside the wall: pierce through to the opposite wall. */
-		int opp = (wall_col == tgtgn->left) ? tgtgn->right : tgtgn->left;
-		int step = (opp < tc) ? 1 : -1;
-		int cc;
-
-		putch(tr, wall_col, '-');
-		putch(tr, opp, '+');
-		for (cc = opp + step; cc != tc; cc += step)
-			putch(tr, cc, '-');
+		/* horizontal edge: source below (offset from vertical), target left */
+		lr = n1->src_label_y + 1;
+		if (lr > n1->bottom + 1)
+			n1->src_label_y = lr;
+		lc = n1->right + 2;
+		putstr(lr, lc, h1);
+		lr = n2->cy;
+		lc = n2->left - (int)strlen(h2) - 1;
+		putstr(lr, lc, h2);
 	}
-
-	draw_path_line(path, pathlen);
 
 out:
 	free(path);
 }
 
 /*
- * Draw all edges, tree edges first and non-tree edges afterwards.
+ * Draw all edges.
  */
 static void
 draw_edges(void)
@@ -1214,11 +1294,7 @@ draw_edges(void)
 	int i;
 
 	for (i = 0; i < num_edges; i++)
-		if (edges[i].tree)
-			draw_tree_edge(i);
-	for (i = 0; i < num_edges; i++)
-		if (!edges[i].tree)
-			route_cross_edge(i);
+		route_edge(i);
 }
 
 /*
@@ -1269,46 +1345,53 @@ render_graph(void)
 {
 	int min_left, max_right, max_y, rows, cols, i, top;
 
-	compute_layout();
+	compute_box_width();
 	layout_graph();
 
 	find_bounds(&min_left, &max_right, &max_y);
 
 	rows = max_y + BOX_H + VMARGIN;
 	cols = max_right + HMARGIN + 1;
-	if (cols < next_comp_x + HMARGIN)
-		cols = next_comp_x + HMARGIN;
 	if (rows < VMARGIN + BOX_H)
 		rows = VMARGIN + BOX_H;
 
 	/*
-	 * Account for the horizontal space needed by target hook labels that
-	 * may be placed to the right of the rightmost box.
+	 * Account for the horizontal space needed by hook labels that may be
+	 * placed outside the rightmost box.
 	 */
 	{
 		int i;
 
 		for (i = 0; i < num_edges; i++) {
 			struct gedge *e = &edges[i];
-			struct gnode *tgtgn;
+			struct gnode *n1g = find_node(e->id1);
+			struct gnode *n2g = find_node(e->id2);
 			int need;
 
-			if (e->tree)
+			if (n1g == NULL || n2g == NULL)
 				continue;
-			if (e->hook2[0] == '\0')
-				continue;
-			tgtgn = find_node(e->id2);
-			if (tgtgn == NULL)
-				continue;
-			need = tgtgn->right + 4 + strlen(e->hook2) +
-			    HMARGIN + 1;
-			if (need > cols)
-				cols = need;
+			if (e->hook1[0] != '\0') {
+				need = n1g->right + 4 + (int)strlen(e->hook1) +
+				    HMARGIN + 1;
+				if (need > cols)
+					cols = need;
+			}
+			if (e->hook2[0] != '\0') {
+				need = n2g->right + 4 + (int)strlen(e->hook2) +
+				    HMARGIN + 1;
+				if (need > cols)
+					cols = need;
+			}
 		}
 	}
 
 	if (init_canvas(rows, cols) < 0)
 		return;
+
+	for (i = 0; i < num_nodes; i++) {
+		nodes[i].src_label_y = nodes[i].bottom + 1;
+		nodes[i].tgt_label_y = nodes[i].top - 1;
+	}
 
 	for (i = 0; i < num_nodes; i++)
 		draw_box(i);

@@ -1,4 +1,4 @@
-#include "ngctl.h"
+#include <ngctl.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -176,11 +176,36 @@ main(void)
 		{ 0x4000, 0x1000, "da", "ad" },
 	};
 
+	struct nodeinfo case_f[] = {
+		{ "A", "socket", 0x1000, 0 },
+		{ "B", "socket", 0x2000, 0 },
+		{ "C", "tee", 0x3000, 0 },
+	};
+	struct edge case_f_e[] = {
+		{ 0x1000, 0x3000, "a_out", "c_in" },
+		{ 0x2000, 0x3000, "b_out", "c_in2" },
+	};
+
+	struct nodeinfo case_g[] = {
+		{ "socket", "socket", 0x1000, 0 },
+		{ "tee", "tee", 0x2000, 0 },
+		{ "echo1", "echo", 0x3000, 0 },
+		{ "echo2", "echo", 0x4000, 0 },
+		{ "re0", "ether", 0x5000, 0 },
+	};
+	struct edge case_g_e[] = {
+		{ 0x1000, 0x2000, "raw", "input" },
+		{ 0x2000, 0x3000, "left", "input" },
+		{ 0x2000, 0x4000, "right", "input" },
+	};
+
 	run_case("A: linear", case_a, 3, case_a_e, 2);
 	run_case("B: tee branch", case_b, 4, case_b_e, 3);
 	run_case("C: multi-level branch", case_c, 6, case_c_e, 5);
 	run_case("D: isolated", case_d, 3, case_d_e, 1);
 	run_case("E: cycle", case_e, 4, case_e_e, 4);
+	run_case("F: confluence", case_f, 3, case_f_e, 2);
+	run_case("G: socket-tee-echo + isolated re0", case_g, 5, case_g_e, 3);
 
 	return (0);
 }
